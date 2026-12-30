@@ -16,20 +16,35 @@ SRCDIR := src
 INCDIR := include
 LIBDIR := lib
 
-SOURCES := $(wildcard $(SRCDIR)/*.cpp)
+SOURCES := $(filter-out $(SRCDIR)/nna_bench.cpp,$(wildcard $(SRCDIR)/*.cpp))
 OBJFILES := $(patsubst $(SRCDIR)/%.cpp,$(SRCDIR)/%.o,$(SOURCES))
+
+BENCH_SRCDIR := bench-src
+BENCH_SRC := $(SRCDIR)/nna_bench.cpp
+BENCH_OBJ := $(BENCH_SRCDIR)/nna_bench.o
+BENCH_TARGET := nna_bench
 
 INCLUDES_SRC += -I$(SRCDIR) -I$(INCDIR)
 
 LIBRARIES += $(LIBDIR)/libawipubsp.a -lpthread -lm
 
+.DEFAULT_GOAL := all
+
 $(SRCDIR)/%.o: $(SRCDIR)/%.cpp
+	$(CC) $(CCFLAGS) $(INCLUDES_SRC) -c -o $@ $<
+
+$(BENCH_OBJ): $(BENCH_SRC)
+	@mkdir -p $(BENCH_SRCDIR)
 	$(CC) $(CCFLAGS) $(INCLUDES_SRC) -c -o $@ $<
 
 all: $(OBJFILES)
 	$(CC) $(CCFLAGS) -o $(TARGET) $(OBJFILES) $(LIBRARIES)
 
-clean:
-	rm -f $(OBJFILES) $(TARGET)
+bench: $(BENCH_OBJ)
+	$(CC) $(CCFLAGS) -o $(BENCH_TARGET) $(BENCH_OBJ) $(LIBRARIES)
 
-.PHONY: all clean
+clean:
+	rm -f $(OBJFILES) $(TARGET) $(BENCH_OBJ) $(BENCH_TARGET)
+	rm -rf $(BENCH_SRCDIR)
+
+.PHONY: all bench clean

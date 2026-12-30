@@ -2,25 +2,14 @@
 
 基于全志官方 NPU 用户态库 `libawipubsp.a` 的 YOLOv2-tiny 端侧推理实现，在 V833（sun8iw19p1）平台上完成 416×416 输入、9 层卷积网络的全部 NPU 计算，支持 BMP 图片推理与检测框绘制。
 
-## 项目概览
-
-| 项目 | 说明 |
-|---|---|
-| 目标平台 | Allwinner V833（sun8iw19p1），ARM Cortex-A7 |
-| NPU 驱动方式 | 官方 `libawipubsp.a` 通用 API（conv/pool program → 轮询信号 → completion） |
-| 网络模型 | YOLOv2-tiny，9 层卷积（3×3/1×1）+ 6 层 maxpool，输出 13×13×425 |
-| 输入 | 416×416 RGB，任意尺寸 BMP 自动双线性缩放 |
-| 输出 | 检测框（NMS 后）+ 原图分辨率画框 BMP |
-| 量化 | int8 权重 / int16 偏置，per-channel，权重编译期内嵌 |
-
 ## 目录结构
 
 ```
 yolo2tiny_v833/
-├── Makefile               # 独立编译（include/lib 均在项目目录内）
-├── build.sh               # 一键编译
+├── Makefile               # 独立编译（include/lib 均在项目目录内；all=主程序，bench=测速程序）
 ├── src/
 │   ├── nna_yolov2tiny.cpp     # 主程序：NPU 推理驱动 + CPU 解码/NMS/画框
+│   ├── nna_bench.cpp          # 推理测速：循环跑 9 层 NPU 算子链，无后处理
 │   ├── yolo_cpu_ops.h         # 特征图 [g][y][x][8] 布局读取辅助
 │   ├── yolo_weights.h         # 量化权重/偏置/prelu（布局 [ocg][ic_chunk][ky][kx][o][i]）
 │   ├── yolo_image.h           # 内置合成测试图（416x416 RGB）
@@ -72,11 +61,14 @@ yolo2tiny_v833/
 ## 编译
 
 ```bash
-./build.sh            # 输出 nna_yolov2tiny（ARM 可执行文件）
+make                 # 输出 nna_yolov2tiny（ARM 可执行文件）
+make bench           # 输出 nna_bench（推理测速程序，ARM 可执行文件）
+make clean           # 清理所有目标与中间文件
 ```
 
 - 工具链默认指向 musl 交叉编译器（`arm-openwrt-linux-muslgnueabi-g++`），可用 `CC=...` 覆盖。
 - 链接方式：`libawipubsp.a` 静态链接；C 运行时动态链接（依赖板端 musl 库）；权重数据编译期内嵌，运行无需权重文件。
+- `make bench` 将 `nna_bench.cpp` 单独编译为 `nna_bench`，与主程序互不干扰（默认 `all` 目标不会包含它）。
 
 ## 板端运行
 
@@ -99,6 +91,64 @@ cd /tmp/awtest
 ```
 
 PC 端将 jpg/png 转成 24 位 BMP：`python3 -c "from PIL import Image; Image.open('a.jpg').convert('RGB').save('a.bmp','BMP')"`
+
+## 推理性能基准（nna_bench）
+
+`nna_bench` 循环执行完整 9 层 NPU 算子链（conv1+pool … conv9），**不进行任何后处理**（无 decode / NMS / 画框 / BMP 读写），输入为内置 416×416 合成图，用于测量纯推理耗时。
+
+```bash
+# 推送到板子
+adb push nna_bench /tmp/awtest/
+adb shell chmod 755 /tmp/awtest/nna_bench
+
+cd /tmp/awtest
+./nna_bench               # 默认 100 轮，只输出汇总
+./nna_bench 50            # 指定轮数（如 50 轮）
+./nna_bench 10 -v         # -v：打印每轮与每层耗时
+./nna_bench 10 -freq 1200 # 提频到 1200 MHz 跑 10 轮，结束自动恢复原频率
+./nna_bench 10 -freq 1200 -keep   # 保持 1200 MHz 不恢复
+```
+
+输出说明：
+
+- **每轮总耗时**：整条推理链路（输入打包 + strip 搬运 + 所有 NPU 算子 + 轮询等待）
+- **NPU 纯耗时**：`run_op` 内从 program 到 completion 的累计时间，即 NPU 实际计算时间（默认汇总打印 avg/min/max，`-v` 打印每轮明细）
+- **throughput**：`1000 / 平均每轮耗时`（fps）
+
+### NNA 频率
+
+程序启动时通过 `/dev/mem` 读取 CCU 的 `NNA_CFG` 寄存器（`0x30016E0`）打印实际频率，并在结束前自动恢复 `-freq` 改动的值：
+
+```
+NNA clock: 600 MHz (CCU NNA_CFG@0x30016E0, parent=pll_periph0x2(1200MHz, div=2))
+NNA clock: set to 1200 MHz (parent=pll_periph0x2(1200MHz, div=1) via NNA_CFG
+...
+NNA clock: restored NNA_CFG to 0xC1000001
+```
+
+- NNA 时钟挂在 `pll_periph0x2`（1200 MHz），当前被 M 分频 2 整除，实际 **600 MHz**（`0xC1000001`，div=2）
+- `-freq <MHz>` 通过改写 M 分频（`NNA_CFG` bits[4:0]）调节，100~1200 MHz 可设（官方 Datasheet Table 3-4：AI 时钟 1200/2=600、/3=400、/4=300、/5=240、/6=200、/12=100）
+- 改频须在 NNA 空闲时进行（benchmark 在 `hw_init` 后、推理前改，推理后恢复）
+
+### 板端实测（V833）
+
+600 MHz（默认）：
+
+| 项 | 值 |
+|---|---|
+| 每轮 NPU 纯计算 | ≈ 47 ms |
+| 每轮总耗时（avg） | ≈ 122~163 ms |
+| 吞吐 | ≈ 6.1~6.8 fps |
+
+1200 MHz（`-freq 1200`）：
+
+| 项 | 值 |
+|---|---|
+| 每轮 NPU 纯计算 | ≈ **27.7 ms**（1.68× 提升，接近线性 2×） |
+| 每轮总耗时（avg） | ≈ 127 ms（基本不变） |
+| 吞吐 | ≈ 7.9 fps |
+
+**结论**：NPU 在 1200 MHz 稳定工作且结果正确，纯计算时间近乎翻倍；但端到端总耗时受 CPU 输入打包/搬运（约 75 ms）主导，提频对总吞吐提升有限。各层 NPU 耗时（600 MHz）：conv1 分片 0.6~0.9 ms/片（16 片）、conv2/conv3 各 1.3 ms、conv4/5/6 各 2.4 ms、conv7 8.6 ms、conv8 10.6 ms、conv9 0.9 ms。整网平均约 60 GMAC/s ≈ 120 GOPS（0.12 TOPS），大算子 conv7 可达 185 GOPS（≈ V833 标称 0.4 TOPS 的 46%）。
 
 ## 模型权重转换（PC 端）
 
