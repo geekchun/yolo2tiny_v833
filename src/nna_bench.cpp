@@ -7,7 +7,14 @@
  * built-in 416x416 synthetic image from yolo_image.h.
  *
  * Usage:
- *   ./nna_bench [rounds] [-v]     rounds: default 100; -v: per-round detail
+ *   ./nna_bench [rounds] [-v] [-nocache] [-freq <MHz>] [-keep] [-op <1..9>] [-h]
+ *     rounds:  default 100
+ *     -v:      per-round detail
+ *     -nocache: disable conv1 input caching (compare pack overhead)
+ *     -freq <MHz>: set NNA clock (100..1200, default 600); auto-restored
+ *     -keep:   keep the -freq clock after exit
+ *     -op <1..9>: run only that layer (single-op throughput / compute peak)
+ *     -h/--help: show this help
  *
  * Output (default, verbose off): only the summary (avg/min/max, FPS).
  * Printf to a serial/console can skew timing, so per-round lines are opt-in.
@@ -169,6 +176,7 @@ static long long now_us(void)
 static long long g_npu_us;	/* cumulative time inside run_op (NPU only) */
 static int g_verbose;
 static int g_nocache;		/* -nocache: disable conv1 input caching */
+static int g_only_op;		/* -op <1..9>: run only that layer's NPU op */
 
 /* per-layer NPU time accumulation across one benchmark round */
 #define LAYERS 9
@@ -280,6 +288,9 @@ static int run_op(const struct lcfg *cf, int layer, const char *tag)
 		 * fixed 5us sleep latency, then fall back to sleeping. */
 		if (i < 20)
 			continue;
+		if ((i % 10000) == 0)
+			printf("  %-10s WAIT sig=%u (want %u) %d polls\n",
+			       tag, sig, want, i);
 		usleep(5);
 	}
 	long long dt = now_us() - t0;
@@ -289,16 +300,22 @@ static int run_op(const struct lcfg *cf, int layer, const char *tag)
 		lay_cnt[layer]++;
 	}
 
+	if (!ok) {
+		/* NPU did not signal completion: reset the HW so the next op is not
+		 * stuck on a stale state, then report the failure. */
+		aw_ai_op_completion(id1);
+		if (cf->pool)
+			aw_ai_op_completion(id2);
+		hw_reset();
+		printf("  %-10s TIMEOUT sig=%u (want %u) after %d polls (%.1f ms)\n",
+		       tag, sig, want, 200000, dt / 1000.0);
+		return -1;
+	}
+
 	aw_ai_op_completion(id1);
 	if (cf->pool)
 		aw_ai_op_completion(id2);
 	hw_reset();
-
-	if (!ok) {
-		printf("  %-10s TIMEOUT sig=%u (want %u) %.1fms\n",
-		       tag, sig, want, dt / 1000.0);
-		return -1;
-	}
 	if (g_verbose)
 		printf("  %-10s ok sig=%u %.1fms\n", tag, sig, dt / 1000.0);
 	return 0;
@@ -429,6 +446,7 @@ static int run_inference(void)
 	}
 
 	/* ---- conv1 + pool2: 416x416x8 -> 208x208x16, 8 strips x 52 rows ---- */
+	if (g_only_op == 0 || g_only_op == 1) {
 	/* conv1 input is a fixed image: pack it once into a full-frame buffer on
 	 * the first round, then slice rows from the cache on later rounds
 	 * (disabled with -nocache). */
@@ -508,8 +526,10 @@ static int run_inference(void)
 					   p1_off, 208, 208, s * 26, dst_x);
 		}
 	}
+	}	/* conv1 block */
 
 	/* ---- conv2 + pool2: 208x208x16 -> 104x104x32, 4 strips x 52 rows ---- */
+	if (g_only_op == 0 || g_only_op == 2) {
 	for (int s = 0; s < 4; s++) {
 		int own_y0 = s * 52;
 		int feed_y0 = own_y0 - 1;
@@ -558,8 +578,10 @@ static int run_inference(void)
 		scatter_strip_rows(strip_out_off, 26, 104, 32,
 				   p2_off, 104, s * 26);
 	}
+	}	/* conv2 block */
 
 	/* ---- conv3 + pool2: 104x104x32 -> 52x52x64, 2 strips x 52 rows ---- */
+	if (g_only_op == 0 || g_only_op == 3) {
 	for (int s = 0; s < 2; s++) {
 		int own_y0 = s * 52;
 		int feed_y0 = own_y0 - 1;
@@ -608,8 +630,10 @@ static int run_inference(void)
 		scatter_strip_rows(strip_out_off, 26, 52, 64,
 				   p3_off, 52, s * 26);
 	}
+	}	/* conv3 block */
 
 	/* ---- conv4 + pool2: 52x52x64 -> 26x26x128 (single op) ---- */
+	if (g_only_op == 0 || g_only_op == 4) {
 	{
 		struct lcfg c;
 		memset(&c, 0, sizeof(c));
@@ -639,8 +663,10 @@ static int run_inference(void)
 		if (run_op(&c, 3, "conv4") != 0)
 			return -1;
 	}
+	}	/* conv4 block */
 
 	/* ---- conv5 + pool2: 26x26x128 -> 13x13x256 (single op) ---- */
+	if (g_only_op == 0 || g_only_op == 5) {
 	{
 		struct lcfg c;
 		memset(&c, 0, sizeof(c));
@@ -670,8 +696,10 @@ static int run_inference(void)
 		if (run_op(&c, 4, "conv5") != 0)
 			return -1;
 	}
+	}	/* conv5 block */
 
 	/* ---- conv6 + pool1pad (2x2 s1 pad -inf): 13x13x256 -> 13x13x512 ---- */
+	if (g_only_op == 0 || g_only_op == 6) {
 	{
 		struct lcfg c;
 		memset(&c, 0, sizeof(c));
@@ -701,8 +729,10 @@ static int run_inference(void)
 		if (run_op(&c, 5, "conv6") != 0)
 			return -1;
 	}
+	}	/* conv6 block */
 
 	/* ---- conv7: 13x13x512 -> 13x13x1024 (conv only) ---- */
+	if (g_only_op == 0 || g_only_op == 7) {
 	{
 		struct lcfg c;
 		memset(&c, 0, sizeof(c));
@@ -727,8 +757,10 @@ static int run_inference(void)
 		if (run_op(&c, 6, "conv7") != 0)
 			return -1;
 	}
+	}	/* conv7 block */
 
 	/* ---- conv8: 13x13x1024 -> 13x13x512 (conv only) ---- */
+	if (g_only_op == 0 || g_only_op == 8) {
 	{
 		struct lcfg c;
 		memset(&c, 0, sizeof(c));
@@ -753,8 +785,10 @@ static int run_inference(void)
 		if (run_op(&c, 7, "conv8") != 0)
 			return -1;
 	}
+	}	/* conv8 block */
 
 	/* ---- conv9: 13x13x512 -> 13x13x432, 1x1, linear ---- */
+	if (g_only_op == 0 || g_only_op == 9) {
 	{
 		struct lcfg c;
 		memset(&c, 0, sizeof(c));
@@ -779,6 +813,7 @@ static int run_inference(void)
 		if (run_op(&c, 8, "conv9") != 0)
 			return -1;
 	}
+	}	/* conv9 block */
 
 	return 0;
 }
@@ -790,12 +825,57 @@ int main(int argc, char **argv)
 	int keep_freq = 0;	/* -keep: leave the modified clock after exit */
 	uint32_t orig_cfg = 0;	/* raw NNA_CFG value read before -freq override */
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "-verbose") == 0)
+		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+			printf("Usage: ./nna_bench [rounds] [options]\n");
+			printf("\n");
+			printf("  rounds           number of benchmark rounds (default 100)\n");
+			printf("  -v, -verbose     print per-round and per-layer timing\n");
+			printf("  -nocache         disable conv1 input caching (compare pack cost)\n");
+			printf("  -freq <MHz>      set NNA clock, rounded down to 1200/div:\n");
+			printf("                   1200,600,400,300,240,200,171,150,133,120,109,100.\n");
+			printf("                   Default 600; auto-restored unless -keep.\n");
+			printf("  -keep            keep the -freq clock after exit\n");
+			printf("  -op <1..9>       run only one layer (single-op mode):\n");
+			printf("                   1=conv1+pool2 .. 9=conv9.\n");
+			printf("                   Warm-up runs the full chain once to fill inputs,\n");
+			printf("                   then each round repeats only that layer.\n");
+			printf("                   Use op 7 (conv7) for the compute peak:\n");
+			printf("                   no channel padding, no tiling, not bandwidth-bound.\n");
+			printf("  -h, --help       show this help\n");
+			printf("\n");
+			printf("Examples:\n");
+			printf("  ./nna_bench 50                # 50 rounds, default 600 MHz\n");
+			printf("  ./nna_bench 10 -freq 1200     # 10 rounds at 1200 MHz\n");
+			printf("  ./nna_bench 100 -op 7 -freq 1200  # conv7 compute peak\n");
+			return 0;
+		}
+		else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "-verbose") == 0)
 			g_verbose = 1;
 		else if (strcmp(argv[i], "-nocache") == 0)
 			g_nocache = 1;
-		else if (strcmp(argv[i], "-freq") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "-op") == 0) {
+			if (i + 1 >= argc) {
+				printf("error: -op requires an argument (1..9)\n");
+				return 1;
+			}
+			g_only_op = atoi(argv[++i]);
+			if (g_only_op < 1 || g_only_op > 9) {
+				printf("error: -op must be 1..9 (got %d)\n", g_only_op);
+				return 1;
+			}
+		}
+		else if (strcmp(argv[i], "-freq") == 0) {
+			if (i + 1 >= argc) {
+				printf("error: -freq requires an argument (100..1200)\n");
+				return 1;
+			}
 			set_freq = atoi(argv[++i]);
+			if (set_freq < 100 || set_freq > 1200) {
+				printf("error: -freq must be 100..1200 (got %d)\n",
+				       set_freq);
+				return 1;
+			}
+		}
 		else if (strcmp(argv[i], "-keep") == 0)
 			keep_freq = 1;
 		else
@@ -827,11 +907,15 @@ int main(int argc, char **argv)
 	if (set_freq > 0) {
 		int mux = -1, div = -1;
 		int new_mhz = write_nna_clk_mhz(set_freq, &mux, &div);
-		if (new_mhz > 0)
+		if (new_mhz > 0) {
 			printf("NNA clock: set to %d MHz (parent=%s%dMHz, div=%d) via NNA_CFG\n",
 			       new_mhz, mux == 1 ? "pll_periph0x2(" : "pll_periph0(",
 			       mux == 1 ? 1200 : 600, div);
-		else
+			if (new_mhz != set_freq)
+				printf("  note: NNA clock is 1200/div, so %d MHz "
+				       "was aligned to %d MHz\n",
+				       set_freq, new_mhz);
+		} else
 			printf("NNA clock: -freq %d failed (parent unknown?)\n",
 			       set_freq);
 	}
@@ -903,14 +987,24 @@ int main(int argc, char **argv)
 		       lay_info[i].out_w, lay_info[i].out_h, lay_info[i].oc);
 	}
 
-	/* warm-up run (excludes init jitter from the stats) */
-	if (run_inference() != 0) {
-		printf("warm-up inference FAILED\n");
-		return 1;
+	/* warm-up run: full chain if -op given, so target layer's input buffers
+	 * are populated; otherwise normal warm-up. Excludes init jitter. */
+	{
+		int saved_only_op = g_only_op;
+		if (g_only_op > 0)
+			g_only_op = 0;	/* full chain once to fill inputs */
+		if (run_inference() != 0) {
+			printf("warm-up inference FAILED\n");
+			return 1;
+		}
+		g_only_op = saved_only_op;
 	}
 
 	printf("benchmark: %d rounds, input=%dx%dx%d RGB (%d KB), no post-processing\n",
 	       rounds, IN_W, IN_H, 3, IN_W * IN_H * 3 / 1024);
+	if (g_only_op > 0)
+		printf("  (single-op mode: only %s, %d round = 1 op)\n",
+		       lay_info[g_only_op - 1].name, rounds);
 	long long total = 0, min = 0, max = 0;
 	long long npu_total = 0, npu_min = 0, npu_max = 0;
 	for (int i = 0; i < rounds; i++) {
@@ -951,6 +1045,20 @@ int main(int argc, char **argv)
 	for (int i = 0; i < LAYERS; i++) {
 		printf("  %-12s %8lld %8.3f\n",
 		       lay_info[i].name, lay_us[i], lay_us[i] / 1000.0);
+	}
+
+	/* single-op mode: report the layer's actual compute throughput */
+	if (g_only_op > 0) {
+		static const double lay_macs[LAYERS] = {
+			199.4e6, 199.4e6, 199.4e6, 199.4e6, 199.4e6,
+			199.4e6, 797.4e6, 797.4e6, 37.4e6
+		};
+		int idx = g_only_op - 1;
+		double t = npu_avg / 1000.0;	/* seconds */
+		double gmacs = lay_macs[idx] / 1e9;
+		printf("\nsingle-op %s: %.3f ms/op\n", lay_info[idx].name, npu_avg);
+		printf("  MACs = %.1f M, throughput = %.1f GMAC/s = %.0f GOPS\n",
+		       lay_macs[idx] / 1e6, gmacs / t, gmacs / t * 2.0);
 	}
 
 	/* restore original clock unless -keep was given */

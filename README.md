@@ -108,6 +108,8 @@ cd /tmp/awtest
 ./nna_bench 10 -freq 1200 # 提频到 1200 MHz 跑 10 轮，结束自动恢复原频率
 ./nna_bench 10 -freq 1200 -keep   # 保持 1200 MHz 不恢复
 ./nna_bench 10 -nocache   # 关闭 conv1 输入缓存（对比打包开销）
+./nna_bench 100 -op 7     # 只循环跑 conv7（单算子测算力峰值）
+./nna_bench 100 -op 8     # 只循环跑 conv8
 ```
 
 输出说明：
@@ -115,6 +117,7 @@ cd /tmp/awtest
 - **每轮总耗时**：整条推理链路（输入打包 + strip 搬运 + 所有 NPU 算子 + 轮询等待）
 - **NPU 纯耗时**：`run_op` 内从 `aw_ai_conv_program` 提交完成到 `readl_sig()` 读到完成信号的累计时间——即**从数据提交给 NPU 到计算完成**的实际计算时间（权重/偏置/prelu 在 main 中已一次性上传，program 仅写描述符启动 NPU）。默认汇总打印 avg/min/max，`-v` 打印每轮明细。**该值用于推算实际算力**（整网 MACs ÷ 纯耗时）
 - **throughput**：`1000 / 平均每轮耗时`（fps）
+- **`-op <1..9>` 单算子模式**：warm-up 先跑完整链路准备各层输入，之后每轮只循环执行指定层。`-op 7` 可测纯大算子峰值算力（conv7 无补零、无分片、非带宽瓶颈）。`-op 4~9` 为纯 NPU 单算子；`-op 1~3` 含分片与输入打包开销，非纯计算。汇总额外打印该层 MACs 与实际 GMAC/s / GOPS
 
 CPU 侧开销优化：
 
