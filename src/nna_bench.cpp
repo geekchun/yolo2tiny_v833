@@ -7,12 +7,13 @@
  * built-in 416x416 synthetic image from yolo_image.h.
  *
  * Usage:
- *   ./nna_bench [rounds] [-v] [-nocache] [-freq <MHz>] [-keep] [-op <1..9>] [-h]
+ *   ./nna_bench [rounds] [-v] [-nocache] [-mux <0..6>] [-div <1..32>] [-keep] [-op <1..9>] [-h]
  *     rounds:  default 100
  *     -v:      per-round detail
  *     -nocache: disable conv1 input caching (compare pack overhead)
- *     -freq <MHz>: set NNA clock (100..1200, default 600); auto-restored
- *     -keep:   keep the -freq clock after exit
+ *     -mux <0..6>: force NNA parent clock source (pll_periph0x2 default)
+ *     -div <1..32>: force NNA M divider (FACTOR_M+1); NNA = parent/div
+ *     -keep:   keep the -div/-mux clock after exit
  *     -op <1..9>: run only that layer (single-op throughput / compute peak)
  *     -h/--help: show this help
  *
@@ -38,12 +39,25 @@
 #define IN_H 416
 #define DMA_SIZE 0x1000000
 
+/* ANSI colors: highlight the real NNA clock in reports */
+#define ANSI_ORANGE "\033[38;5;208m"
+#define ANSI_RED   "\033[1;31m"
+#define ANSI_GREEN "\033[1;32m"
+#define ANSI_YELLOW "\033[1;33m"
+#define ANSI_CYAN  "\033[1;36m"
+#define ANSI_RESET "\033[0m"
+
 /* CCU register block (per dts clocks reg: 0x03001000) */
 #define CCU_BASE 0x03001000UL
-#define NNA_CFG  0x06E0UL	/* NNA clock config: mux bits24-25, div bits0-4, gate bit31 */
+#define NNA_CFG  0x06E0UL	/* NNA clock config: mux bits24-26, div bits0-4, gate bit31 */
 #define NNA_GATE 0x06ECUL	/* NNA clock gate/reset */
+#define PLL_CPU_CFG    0x0000UL	/* pll_cpu:   N bits[15:8], P bits[17:16], EN bit31 */
+#define PLL_UNI_CFG 0x0028UL	/* pll_uni control: N factor bits[15:8], EN bit31 */
 
-/* parent clock table of the NNA periph clock (see clk-sun8iw19.c) */
+/* parent clock table of the NNA periph clock (per V833 datasheet clock tree;
+ * order matches clk-sun8iw19.c nna_parents[]). mux is 3 bits (24..26).
+ * These are only labels/fallbacks; read_pll_freq_mhz() computes the real
+ * frequency from the PLL registers for every mux. */
 static const long nna_parent_mhz[7] = {
 	600,	/* pll_periph0   (index 0) */
 	1200,	/* pll_periph0x2 (index 1, default per dts) */
@@ -53,10 +67,13 @@ static const long nna_parent_mhz[7] = {
 	0,	/* pll_cpu       (index 5) */
 	0,	/* pll_csi       (index 6) */
 };
+static const char *const nna_parent_name[7] = {
+	"pll_periph0", "pll_periph0x2", "pll_uni", "pll_unix2",
+	"pll_video0x4", "pll_cpu", "pll_csi"
+};
 
-/* read NNA clock frequency (MHz) directly from the CCU registers via /dev/mem.
- * freq = parent / (M + 1), M = NNA_CFG bits[4:0]. */
-static int read_nna_clk_mhz(int *out_mux, int *out_div)
+/* Read a 32-bit CCU register via /dev/mem. Returns 0 on success, -1 on error. */
+static int read_ccu_reg(uint32_t off, uint32_t *out)
 {
 	int fd = open("/dev/mem", O_RDONLY | O_SYNC);
 	if (fd < 0)
@@ -66,19 +83,125 @@ static int read_nna_clk_mhz(int *out_mux, int *out_div)
 	close(fd);
 	if (map == MAP_FAILED)
 		return -1;
-	uint32_t v = map[NNA_CFG / 4];
+	*out = map[off / 4];
 	munmap((void *)map, 0x1000);
+	return 0;
+}
 
-	int mux = (v >> 24) & 0x3;
-	int m = (v & 0x1f) + 1;	/* divider is (value + 1) */
-	long parent = (mux < 7) ? nna_parent_mhz[mux] : 0;
-	if (out_mux)
-		*out_mux = mux;
-	if (out_div)
-		*out_div = m;
-	if (parent <= 0)
-		return 0;	/* unknown/unlisted parent, report 0 */
-	return (int)(parent / m);
+/* Write a 32-bit CCU register via /dev/mem. Returns 0 on success, -1 on error. */
+static int write_ccu_reg(uint32_t off, uint32_t val)
+{
+	int fd = open("/dev/mem", O_RDWR | O_SYNC);
+	if (fd < 0)
+		return -1;
+	volatile uint32_t *map = (volatile uint32_t *)mmap(
+		NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, CCU_BASE);
+	close(fd);
+	if (map == MAP_FAILED)
+		return -1;
+	map[off / 4] = val;
+	munmap((void *)map, 0x1000);
+	return 0;
+}
+
+/* Set PLL_PERIPH0 (CCU 0x0020) N factor (bits[15:8]) to a target 2X
+ * frequency. 2X = 24MHz*(N+1)/((D1+1)*(D2+1)); with D1=D2=0 this is
+ * N = 2X/24 - 1. Only the N field is touched, everything else preserved.
+ * Returns the new 2X freq in MHz, or 0 on failure.
+ * NOTE: the IPU library (hw_init -> ipu_open_clock) hard-writes
+ * PLL_PERIPH0=0xA8001E00 (N=30, 2X=744MHz) on every init, so this must be
+ * called AFTER hw_init() to stick. */
+static long write_pll_periph0_n(long n_factor)
+{
+	if (n_factor < 0 || n_factor > 254)
+		return 0;
+	uint32_t r = 0;
+	if (read_ccu_reg(0x0020, &r) != 0)
+		return 0;
+	/* keep EN(31)/LOCK_EN(29) and D1/D2; replace N bits[15:8] */
+	r = (r & ~0xFF00U) | ((uint32_t)n_factor << 8);
+	if (write_ccu_reg(0x0020, r) != 0)
+		return 0;
+	/* wait for LOCK (bit28) with a small timeout */
+	for (int i = 0; i < 100; i++) {
+		uint32_t chk = 0;
+		read_ccu_reg(0x0020, &chk);
+		if (chk & 0x10000000U)
+			break;
+		usleep(1000);
+	}
+	return 24L * (n_factor + 1);	/* 2X, D1=D2=0 assumed */
+}
+
+/* Compute the real parent clock frequency (MHz) for a given NNA mux index by
+ * reading the PLL control registers. Bit layout and formulas follow the
+ * sun8iw19p1 clock driver (clk-sun8iw19.c):
+ *   all PLLs:   N bits[15:8], value N+1 (N=FACTOR_N+1)
+ *   periph0/uni/csi: D1=bit1, D2=bit0 (each 0/1, so /1 or /2)
+ *   video0:          D1=bit1 (0/1)
+ *   cpu:             P bits[17:16] (00=1,01=2,10=4)
+ *
+ *   pll_periph0 = 24*(N+1) / (2*(D1+1)*(D2+1))   -> 1X (driver reports 1X)
+ *   pll_unix2   = 2 * pll_uni1x
+ *   pll_video0  = 24*(N+1) / (4*(D1+1))          -> 1X; 4X = 4 * 1X
+ *   pll_cpu     = 24*(N+1) / P                   -> direct
+ *   pll_csi     = 24*(N+1) / ((D1+1)*(D2+1))     -> direct
+ * Returns 0 if the PLL is disabled or unknown. */
+static long read_pll_freq_mhz(int mux)
+{
+	uint32_t r = 0;
+	long n, d = 1;
+	switch (mux) {
+	case 0:	/* PLL_PERI0(1X) = 2X/2 */
+	case 1:	/* PLL_PERI0(2X) = 24*(N+1)/((D1+1)*(D2+1)) */
+		if (read_ccu_reg(0x0020, &r) != 0)
+			return 0;
+		if (!(r & 0x80000000U))	/* PLL_ENABLE */
+			return 0;
+		n = ((r >> 8) & 0xff) + 1;		/* N = FACTOR_N+1 */
+		d = (((r >> 1) & 0x1) + 1) * (((r >> 0) & 0x1) + 1); /* D1=bit1,D2=bit0 */
+		return 24L * n / d / (mux == 0 ? 2 : 1);
+	case 2:	/* PLL_UNI(1X) = 2X/2 */
+	case 3:	/* PLL_UNI(2X) = 24*(N+1)/((D1+1)*(D2+1)) */
+		if (read_ccu_reg(0x0028, &r) != 0)
+			return 0;
+		if (!(r & 0x80000000U))
+			return 0;
+		n = ((r >> 8) & 0xff) + 1;
+		d = (((r >> 1) & 0x1) + 1) * (((r >> 0) & 0x1) + 1);
+		return 24L * n / d / (mux == 2 ? 2 : 1);
+	case 4:	/* PLL_VIDEO0(4X) = 24*(N+1)/(D1+1) */
+		if (read_ccu_reg(0x0040, &r) != 0)
+			return 0;
+		if (!(r & 0x80000000U))
+			return 0;
+		n = ((r >> 8) & 0xff) + 1;		/* N = FACTOR_N+1 */
+		d = ((r >> 1) & 0x1) + 1;		/* D1=bit1 */
+		return 24L * n / d;
+	case 5:	/* PLL_CPUX = 24*(N+1)/P */
+		if (read_ccu_reg(0x0000, &r) != 0)
+			return 0;
+		if (!(r & 0x80000000U))
+			return 0;
+		n = ((r >> 8) & 0xff) + 1;		/* N = FACTOR_N+1 */
+		switch ((r >> 16) & 0x3) {		/* P = OUT_EXT_DIVP */
+		case 0: d = 1; break;
+		case 1: d = 2; break;
+		case 2: d = 4; break;
+		default: d = 1; break;	/* 11: reserved */
+		}
+		return 24L * n / d;
+	case 6:	/* PLL_CSI = 24*(N+1)/((D1+1)*(D2+1)) */
+		if (read_ccu_reg(0x00E0, &r) != 0)
+			return 0;
+		if (!(r & 0x80000000U))
+			return 0;
+		n = ((r >> 8) & 0xff) + 1;
+		d = (((r >> 1) & 0x1) + 1) * (((r >> 0) & 0x1) + 1);
+		return 24L * n / d;
+	default:
+		return 0;
+	}
 }
 
 /* read the raw 32-bit value of the NNA_CFG register */
@@ -113,10 +236,83 @@ static int write_raw_nna_cfg(uint32_t val)
 	return 0;
 }
 
-/* set NNA clock M divider (bits[4:0]) to the given frequency by writing the
- * NNA_CFG register. parent must be one of nna_parent_mhz; only the divider
- * field is touched, everything else is preserved. Returns new freq in MHz. */
-static int write_nna_clk_mhz(int mhz, int *out_mux, int *out_div)
+/* Print a one-shot clock summary: orange line with the three key PLL freqs
+ * (pll_cpu, pll_periph0x2, pll_periph0), then the active NNA source and the
+ * resulting NNA clock (parent/div). Called after all -div/-mux/-pll options
+ * have been applied, so it shows the final state only. */
+static void print_nna_clock(void)
+{
+	long cpu_f = read_pll_freq_mhz(5);	/* PLL_CPUX */
+	long pll2x = read_pll_freq_mhz(1);	/* PLL_PERI0(2X) */
+	long pll1x = read_pll_freq_mhz(0);	/* PLL_PERI0(1X) */
+	uint32_t v = 0;
+	read_raw_nna_cfg(&v);
+	int mux = (v >> 24) & 0x7;
+	int div = (v & 0x1f) + 1;
+	long parent = (mux < 7) ? read_pll_freq_mhz(mux) : 0;
+	const char *pn = (mux < 7) ? nna_parent_name[mux] : "unknown";
+
+	/* line 1 (orange): key PLL freqs */
+	printf(ANSI_ORANGE "PLL: cpu=%ldM periph0x2=%ldM periph0=%ldM" ANSI_RESET "\n",
+	       cpu_f, pll2x, pll1x);
+
+	/* line 2: active source */
+	if (parent > 0)
+		printf("NNA source: %s " ANSI_GREEN "%ld MHz" ANSI_RESET "\n",
+		       pn, parent);
+	else
+		printf("NNA source: %s " ANSI_YELLOW "freq unknown" ANSI_RESET "\n",
+		       pn);
+
+	/* line 3: final NNA clock */
+	if (parent > 0)
+		printf("NNA clock:  " ANSI_GREEN "%ld MHz" ANSI_RESET
+		       " (div=%d)\n", parent / div, div);
+	else
+		printf("NNA clock:  " ANSI_YELLOW "unknown" ANSI_RESET " (div=%d)\n",
+		       div);
+}
+
+/* write pll_uni to a target frequency by changing only the N factor
+ * (bits[15:8]) of PLL_UNI_CFG; everything else is preserved.
+ *   pll_uni = 24MHz * (N+1) / (2*(D1+1)*(D2+1)),  D1=D2=0 in default
+ * so  N = freq / 12 - 1   (freq in MHz).
+ * Returns the actual frequency in MHz, or 0 on failure.
+ * pll_uni only feeds media blocks (de/isp/ve/csi) that are unused here,
+ * so raising it does not disturb UART/bus. */
+static int write_pll_uni_mhz(int mhz, uint32_t *out_orig)
+{
+	if (mhz < 120 || mhz > 996) {
+		printf("pll_uni: %d MHz out of range (120..996)\n", mhz);
+		return 0;
+	}
+	int n = mhz / 12 - 1;
+	if (n < 9 || n > 165)
+		n = mhz / 12 - 1;
+	int fd = open("/dev/mem", O_RDWR | O_SYNC);
+	if (fd < 0)
+		return 0;
+	volatile uint32_t *map = (volatile uint32_t *)mmap(
+		NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, CCU_BASE);
+	close(fd);
+	if (map == MAP_FAILED)
+		return 0;
+
+	uint32_t v = map[PLL_UNI_CFG / 4];
+	if (out_orig)
+		*out_orig = v;
+	v = (v & ~0x0000FF00U) | ((uint32_t)(n & 0xff) << 8);
+	v |= 0x80000000U;		/* keep PLL enable */
+	map[PLL_UNI_CFG / 4] = v;
+	/* brief settling delay so the PLL can re-lock */
+	for (volatile int i = 0; i < 20000; i++)
+		;
+	munmap((void *)map, 0x1000);
+	return (n + 1) * 12;
+}
+
+/* restore a previously read PLL_UNI_CFG raw value */
+static int write_raw_pll_uni(uint32_t val)
 {
 	int fd = open("/dev/mem", O_RDWR | O_SYNC);
 	if (fd < 0)
@@ -126,29 +322,9 @@ static int write_nna_clk_mhz(int mhz, int *out_mux, int *out_div)
 	close(fd);
 	if (map == MAP_FAILED)
 		return -1;
-
-	uint32_t v = map[NNA_CFG / 4];
-	int mux = (v >> 24) & 0x3;
-	long parent = (mux < 7) ? nna_parent_mhz[mux] : 0;
-	if (parent <= 0) {
-		munmap((void *)map, 0x1000);
-		return 0;	/* unknown parent, cannot compute div */
-	}
-	int div = (parent + mhz - 1) / mhz;	/* nearest divisor */
-	if (div < 1)
-		div = 1;
-	if (div > 32)
-		div = 32;
-	/* divider field = div - 1 */
-	v = (v & ~0x1fU) | (uint32_t)(div - 1);
-	map[NNA_CFG / 4] = v;
+	map[PLL_UNI_CFG / 4] = val;
 	munmap((void *)map, 0x1000);
-
-	if (out_mux)
-		*out_mux = mux;
-	if (out_div)
-		*out_div = div;
-	return (int)(parent / div);
+	return 0;
 }
 
 static uint8_t *V;
@@ -821,9 +997,14 @@ static int run_inference(void)
 int main(int argc, char **argv)
 {
 	int rounds = 100;
-	int set_freq = 0;	/* -freq <MHz>: override NNA clock for the run */
+	int set_div = 0;	/* -div <1..32>: force NNA M divider manually */
+	int set_plln = -1;	/* -plln <N>: set PLL_PERIPH0 N factor (bits[15:8]) */
 	int keep_freq = 0;	/* -keep: leave the modified clock after exit */
-	uint32_t orig_cfg = 0;	/* raw NNA_CFG value read before -freq override */
+	int set_pll = 0;	/* -pll <MHz>: raise pll_uni and point NNA at it */
+	int set_mux = -1;	/* -mux <0..6>: force NNA parent mux after hw_init() */
+	uint32_t orig_cfg = 0;	/* raw NNA_CFG value read at startup (for -keep) */
+	uint32_t orig_pll = 0;	/* raw PLL_UNI_CFG value read before -pll override */
+	uint32_t orig_periph0 = 0;	/* raw PLL_PERIPH0 value read before -plln */
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
 			printf("Usage: ./nna_bench [rounds] [options]\n");
@@ -831,10 +1012,33 @@ int main(int argc, char **argv)
 			printf("  rounds           number of benchmark rounds (default 100)\n");
 			printf("  -v, -verbose     print per-round and per-layer timing\n");
 			printf("  -nocache         disable conv1 input caching (compare pack cost)\n");
-			printf("  -freq <MHz>      set NNA clock, rounded down to 1200/div:\n");
-			printf("                   1200,600,400,300,240,200,171,150,133,120,109,100.\n");
-			printf("                   Default 600; auto-restored unless -keep.\n");
-			printf("  -keep            keep the -freq clock after exit\n");
+			printf("  -div <1..32>     force the NNA M divider (FACTOR_M+1)\n");
+			printf("                   directly: NNA = parent_freq / div.\n");
+			printf("                   Use this to set any frequency on any mux;\n");
+			printf("                   for mux=5 (pll_cpu) the parent is the live\n");
+			printf("                   CPU PLL freq, so -div is the only reliable way.\n");
+			printf("                   The actual NNA freq is computed live from the\n");
+			printf("                   PLL registers and printed at startup.\n");
+			printf("  -plln <N>        set PLL_PERIPH0 N factor (bits[15:8]).\n");
+			printf("                   periph0x2 = 24*(N+1) MHz (D1=D2=0):\n");
+			printf("                   -plln 49 -> 1200M, -plln 30 -> 744M (default).\n");
+			printf("                   Applied AFTER hw_init() so it survives the\n");
+			printf("                   IPU lib's hard-write of 0xA8001E00 (N=30).\n");
+			printf("                   Auto-restored unless -keep.\n");
+			printf("  -pll <MHz>       raise pll_uni to <MHz> (120..996) and\n");
+			printf("                   point NNA at pll_uni directly (mux=2),\n");
+			printf("                   so NNA ~= MHz (downclock only: uni max 996M\n");
+			printf("                   is below the 1200M default; mux=3 pll_unix2\n");
+			printf("                   hangs the NNA on this SoC). Restored unless -keep.\n");
+			printf("  -mux <0..6>      force NNA parent mux (set after hw_init,\n");
+			printf("                   because hw_init() resets NNA_CFG to default\n");
+			printf("                   mux=1/pll_periph0x2):\n");
+			printf("                   0=pll_periph0(1X) 600M  1=pll_periph0(2X) 1200M\n");
+			printf("                   2=pll_uni(1X) 600M      3=pll_uni(2X) 1200M\n");
+			printf("                   4=pll_video0(4X) 1188M  5=pll_cpu (CPU freq)\n");
+			printf("                   6=pll_csi (192-600M)\n");
+			printf("                   div stays untouched. No restore unless -keep.\n");
+			printf("  -keep            keep the -div/-pll/-mux clock after exit\n");
 			printf("  -op <1..9>       run only one layer (single-op mode):\n");
 			printf("                   1=conv1+pool2 .. 9=conv9.\n");
 			printf("                   Warm-up runs the full chain once to fill inputs,\n");
@@ -845,8 +1049,10 @@ int main(int argc, char **argv)
 			printf("\n");
 			printf("Examples:\n");
 			printf("  ./nna_bench 50                # 50 rounds, default 600 MHz\n");
-			printf("  ./nna_bench 10 -freq 1200     # 10 rounds at 1200 MHz\n");
-			printf("  ./nna_bench 100 -op 7 -freq 1200  # conv7 compute peak\n");
+			printf("  ./nna_bench 10 -div 1         # 10 rounds at 1200 MHz (parent/1)\n");
+			printf("  ./nna_bench 100 -op 7 -div 1  # conv7 compute peak\n");
+			printf("  ./nna_bench 10 -plln 49 -div 1 -mux 1  # periph0x2=1200M, NNA=1200M\n");
+			printf("  ./nna_bench 10 -op 7 -mux 5 -div 1  # conv7 at CPU freq (pll_cpu)\n");
 			return 0;
 		}
 		else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "-verbose") == 0)
@@ -864,15 +1070,50 @@ int main(int argc, char **argv)
 				return 1;
 			}
 		}
-		else if (strcmp(argv[i], "-freq") == 0) {
+		else if (strcmp(argv[i], "-div") == 0) {
 			if (i + 1 >= argc) {
-				printf("error: -freq requires an argument (100..1200)\n");
+				printf("error: -div requires an argument (1..32)\n");
 				return 1;
 			}
-			set_freq = atoi(argv[++i]);
-			if (set_freq < 100 || set_freq > 1200) {
-				printf("error: -freq must be 100..1200 (got %d)\n",
-				       set_freq);
+			set_div = atoi(argv[++i]);
+			if (set_div < 1 || set_div > 32) {
+				printf("error: -div must be 1..32 (got %d)\n",
+				       set_div);
+				return 1;
+			}
+		}
+		else if (strcmp(argv[i], "-plln") == 0) {
+			if (i + 1 >= argc) {
+				printf("error: -plln requires an argument (N 0..254)\n");
+				return 1;
+			}
+			set_plln = atoi(argv[++i]);
+			if (set_plln < 0 || set_plln > 254) {
+				printf("error: -plln must be 0..254 (got %d)\n",
+				       set_plln);
+				return 1;
+			}
+		}
+		else if (strcmp(argv[i], "-pll") == 0) {
+			if (i + 1 >= argc) {
+				printf("error: -pll requires an argument (120..996)\n");
+				return 1;
+			}
+			set_pll = atoi(argv[++i]);
+			if (set_pll < 120 || set_pll > 996) {
+				printf("error: -pll must be 120..996 (got %d)\n",
+				       set_pll);
+				return 1;
+			}
+		}
+		else if (strcmp(argv[i], "-mux") == 0) {
+			if (i + 1 >= argc) {
+				printf("error: -mux requires an argument (0..6)\n");
+				return 1;
+			}
+			set_mux = atoi(argv[++i]);
+			if (set_mux < 0 || set_mux > 6) {
+				printf("error: -mux must be 0..6 (got %d)\n", set_mux);
 				return 1;
 			}
 		}
@@ -889,36 +1130,59 @@ int main(int argc, char **argv)
 	hw_init();
 	aw_ai_program_init();
 
-	{
-		int mux = -1, div = -1;
-		int mhz = read_nna_clk_mhz(&mux, &div);
-		read_raw_nna_cfg(&orig_cfg);
-		if (mhz > 0)
-			printf("NNA clock: %d MHz (CCU NNA_CFG@0x%lX, parent=%s%dMHz, div=%d)\n",
-			       mhz, CCU_BASE + NNA_CFG,
-			       mux == 1 ? "pll_periph0x2(" : "pll_periph0(",
-			       mux == 1 ? 1200 : 600, div);
-		else if (mhz == 0)
-			printf("NNA clock: parent clock not in list (CCU NNA_CFG@0x%lX)\n",
-			       CCU_BASE + NNA_CFG);
+	/* save the raw NNA_CFG seen right after hw_init() for later restore;
+	 * the final clock summary is printed once after all options apply */
+	read_raw_nna_cfg(&orig_cfg);
+
+	/* -plln: set PLL_PERIPH0 N factor. Must run AFTER hw_init() because the
+	 * IPU library hard-writes PLL_PERIPH0=0xA8001E00 (N=30) on every init. */
+	if (set_plln >= 0) {
+		read_ccu_reg(0x0020, &orig_periph0);
+		long f2x = write_pll_periph0_n(set_plln);
+		if (f2x > 0)
+			printf("PLL_PERIPH0: N=%d -> periph0x2 " ANSI_CYAN "%ld MHz"
+			       ANSI_RESET " (was 0x%08X)\n",
+			       set_plln, f2x, orig_periph0);
 		else
-			printf("NNA clock: cannot read /dev/mem (permission?)\n");
+			printf("PLL_PERIPH0: -plln %d failed\n", set_plln);
 	}
-	if (set_freq > 0) {
-		int mux = -1, div = -1;
-		int new_mhz = write_nna_clk_mhz(set_freq, &mux, &div);
+
+	/* -div: force the M divider manually. Works for any mux, including
+	 * mux=5 (pll_cpu) whose parent freq is dynamic. */
+	if (set_div > 0) {
+		uint32_t v = 0;
+		read_raw_nna_cfg(&v);
+		v = (v & ~0x1fU) | (uint32_t)(set_div - 1);
+		v |= 0x80000000U;		/* keep gate enabled */
+		write_raw_nna_cfg(v);
+	}
+	if (set_pll > 0) {
+		uint32_t orig = 0;
+		int new_mhz = write_pll_uni_mhz(set_pll, &orig);
 		if (new_mhz > 0) {
-			printf("NNA clock: set to %d MHz (parent=%s%dMHz, div=%d) via NNA_CFG\n",
-			       new_mhz, mux == 1 ? "pll_periph0x2(" : "pll_periph0(",
-			       mux == 1 ? 1200 : 600, div);
-			if (new_mhz != set_freq)
-				printf("  note: NNA clock is 1200/div, so %d MHz "
-				       "was aligned to %d MHz\n",
-				       set_freq, new_mhz);
+			orig_pll = orig;
+			/* point NNA mux at pll_uni (index 2), div=1, keep gate */
+			uint32_t v = 0;
+			read_raw_nna_cfg(&v);
+			v = (v & ~0x07000000U) | (0x2U << 24);
+			v = (v & ~0x1fU) | 0x0U;	/* div=1 */
+			v |= 0x80000000U;		/* keep gate enabled */
+			write_raw_nna_cfg(v);
 		} else
-			printf("NNA clock: -freq %d failed (parent unknown?)\n",
-			       set_freq);
+			printf("pll_uni: -pll %d failed\n", set_pll);
 	}
+	/* -mux: force NNA parent mux after hw_init() (which resets NNA_CFG to
+	 * default mux=1). Applied last so it wins over -div/-pll; keeps div. */
+	if (set_mux >= 0) {
+		uint32_t v = 0;
+		read_raw_nna_cfg(&v);
+		v = (v & ~0x07000000U) | ((uint32_t)set_mux << 24);
+		v |= 0x80000000U;		/* keep gate enabled */
+		write_raw_nna_cfg(v);
+	}
+
+	/* one-shot final clock summary: orange PLL freqs, source, NNA clock */
+	print_nna_clock();
 
 	void *v = NULL, *p = NULL;
 	dma_mem_alloc(DMA_SIZE, &v, &p);
@@ -1061,11 +1325,33 @@ int main(int argc, char **argv)
 		       lay_macs[idx] / 1e6, gmacs / t, gmacs / t * 2.0);
 	}
 
-	/* restore original clock unless -keep was given */
-	if (set_freq > 0 && !keep_freq && orig_cfg != 0) {
+	/* restore original clock unless -keep was given (after -div or -mux) */
+	if ((set_div > 0 || set_mux >= 0) && !keep_freq && orig_cfg != 0) {
 		if (write_raw_nna_cfg(orig_cfg) == 0)
 			printf("NNA clock: restored NNA_CFG to 0x%08X\n",
 			       orig_cfg);
+	}
+	/* restore pll_uni first (so NNA falls back below 1200), then switch
+	 * NNA_CFG mux back to default pll_periph0x2 (mux=1, div=2). */
+	if (set_pll > 0 && !keep_freq && orig_pll != 0) {
+		uint32_t v = 0;
+		read_raw_nna_cfg(&v);
+		if ((v & 0x07000000U) == (0x2U << 24)) {
+			v = (v & ~0x07000000U) | (0x1U << 24);
+			v = (v & ~0x1fU) | 0x1U;	/* div=2 -> 600 MHz */
+			v |= 0x80000000U;
+			write_raw_nna_cfg(v);
+			printf("NNA clock: switched back to pll_periph0x2\n");
+		}
+		if (write_raw_pll_uni(orig_pll) == 0)
+			printf("pll_uni: restored PLL_UNI_CFG to 0x%08X\n",
+			       orig_pll);
+	}
+	/* restore PLL_PERIPH0 changed by -plln unless -keep */
+	if (set_plln >= 0 && !keep_freq && orig_periph0 != 0) {
+		if (write_ccu_reg(0x0020, orig_periph0) == 0)
+			printf("PLL_PERIPH0: restored to 0x%08X\n",
+			       orig_periph0);
 	}
 
 	hw_deinit();

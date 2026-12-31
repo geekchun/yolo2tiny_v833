@@ -6,7 +6,8 @@
 
 ```
 yolo2tiny_v833/
-├── Makefile               # 独立编译（include/lib 均在项目目录内；all=主程序，bench=测速程序）
+├── Makefile               # 独立编译（include/lib 均在项目目录内；all=全部+脚本入库 bin/）
+├── bin/                   # make all 输出目录：nna_yolov2tiny / nna_bench / axp_vcore / *.sh
 ├── src/
 │   ├── nna_yolov2tiny.cpp     # 主程序：NPU 推理驱动 + CPU 解码/NMS/画框
 │   ├── nna_bench.cpp          # 推理测速：循环跑 9 层 NPU 算子链，无后处理
@@ -18,7 +19,7 @@ yolo2tiny_v833/
 ├── lib/                   # 官方静态库 libawipubsp.a
 ├── models/yolov2-tiny.weights   # 原始 darknet 权重（转换脚本输入）
 ├── test_images/           # 测试 BMP：bus / cats / zidane / cat / mg1
-└── scripts/               # convert_weights.py：darknet .weights + BN 融合 → 量化 → yolo_weights.h
+└── scripts/               # convert_weights.py / axp_vcore.c / setcpu.sh / sweep_oc.sh
 ```
 
 ## 软件架构
@@ -61,20 +62,21 @@ yolo2tiny_v833/
 ## 编译
 
 ```bash
-make                 # 输出 nna_yolov2tiny（ARM 可执行文件）
-make bench           # 输出 nna_bench（推理测速程序，ARM 可执行文件）
+make                 # make all：编译全部二进制 + 拷入脚本，统一输出到 bin/
+make bench           # 只编译 nna_bench
 make clean           # 清理所有目标与中间文件
+make distclean       # 连 bin/ 整个删掉
 ```
 
-- 工具链默认指向 musl 交叉编译器（`arm-openwrt-linux-muslgnueabi-g++`），可用 `CC=...` 覆盖。
+- 工具链默认指向 musl 交叉编译器（`arm-openwrt-linux-muslgnueabi-g++` / `-gcc`），可用 `CC=...` 覆盖。
 - 链接方式：`libawipubsp.a` 静态链接；C 运行时动态链接（依赖板端 musl 库）；权重数据编译期内嵌，运行无需权重文件。
-- `make bench` 将 `nna_bench.cpp` 单独编译为 `nna_bench`，与主程序互不干扰（默认 `all` 目标不会包含它）。
+- `make all` 输出到 `bin/`：`nna_yolov2tiny`、`nna_bench`、`axp_vcore`（AXP2101 电压工具，gcc 编译）、`setcpu.sh`、`sweep_oc.sh`——整个 `bin/` 目录可直接推送到板子。
 
 ## 板端运行
 
 ```bash
 # 推送到板子
-adb push nna_yolov2tiny /tmp/awtest/
+adb push bin/nna_yolov2tiny /tmp/awtest/
 adb push test_images/xxx.bmp /tmp/awtest/
 adb shell chmod 755 /tmp/awtest/nna_yolov2tiny
 
@@ -98,18 +100,20 @@ PC 端将 jpg/png 转成 24 位 BMP：`python3 -c "from PIL import Image; Image.
 
 ```bash
 # 推送到板子
-adb push nna_bench /tmp/awtest/
+adb push bin/nna_bench /tmp/awtest/
 adb shell chmod 755 /tmp/awtest/nna_bench
 
 cd /tmp/awtest
 ./nna_bench               # 默认 100 轮，只输出汇总
 ./nna_bench 50            # 指定轮数（如 50 轮）
 ./nna_bench 10 -v         # -v：打印每轮与每层耗时
-./nna_bench 10 -freq 1200 # 提频到 1200 MHz 跑 10 轮，结束自动恢复原频率
-./nna_bench 10 -freq 1200 -keep   # 保持 1200 MHz 不恢复
+./nna_bench 10 -div 1     # 分频=1（1200 MHz）跑 10 轮，结束自动恢复
+./nna_bench 10 -div 1 -keep   # 保持 1200 MHz 不恢复
 ./nna_bench 10 -nocache   # 关闭 conv1 输入缓存（对比打包开销）
 ./nna_bench 100 -op 7     # 只循环跑 conv7（单算子测算力峰值）
 ./nna_bench 100 -op 8     # 只循环跑 conv8
+./nna_bench 10 -mux 5 -div 1     # NNA 切 pll_cpu 源，div=1（NNA=CPU 频率）
+./nna_bench 10 -plln 49 -div 1 -mux 1  # periph0x2 提频到 1200M，NNA=1200M
 ```
 
 输出说明：
@@ -128,22 +132,25 @@ CPU 侧开销优化：
 
 ### NNA 频率
 
-程序启动时通过 `/dev/mem` 读取 CCU 的 `NNA_CFG` 寄存器（`0x30016E0`）打印实际频率，并在结束前自动恢复 `-freq` 改动的值：
+程序启动后通过 `/dev/mem` 读取 CCU 寄存器打印**最终时钟状态**（配置全部应用后统一输出三行，无中间过程）：
 
 ```
-NNA clock: 600 MHz (CCU NNA_CFG@0x30016E0, parent=pll_periph0x2(1200MHz, div=2))
-NNA clock: set to 1200 MHz (parent=pll_periph0x2(1200MHz, div=1) via NNA_CFG
-...
-NNA clock: restored NNA_CFG to 0xC1000001
+PLL: cpu=1200M periph0x2=1200M periph0=372M        ← 橙色：三个关键 PLL 实时频率
+NNA source: pll_cpu 1200 MHz                         ← 绿色：当前 source
+NNA clock:  1200 MHz (div=1)                         ← 绿色：NNA 实际频率 = source/div
 ```
 
-- NNA 时钟挂在 `pll_periph0x2`（1200 MHz），当前被 M 分频 2 整除，实际 **600 MHz**（`0xC1000001`，div=2）
-- `-freq <MHz>` 通过改写 M 分频（`NNA_CFG` bits[4:0]）调节，100~1200 MHz 可设（官方 Datasheet Table 3-4：AI 时钟 1200/2=600、/3=400、/4=300、/5=240、/6=200、/12=100）
-- 改频须在 NNA 空闲时进行（benchmark 在 `hw_init` 后、推理前改，推理后恢复）
+- 三个 PLL 频率均由 `read_pll_freq_mhz()` **从寄存器实时计算**（数据手册 §3.3.5 公式 + sun8iw19p1 驱动位域，非查表）：
+  - `periph0x2` = `24×(N+1)/((D1+1)·(D2+1))`（PLL_PERIPH0 @0x0020，N=bits[15:8]）
+  - `cpu` = `24×(N+1)/P`（PLL_CPU @0x0000，P=bits[17:16]）
+- `-div <1..32>` 改写 M 分频（`NNA_CFG` bits[4:0]，FACTOR_M+1）：**NNA = source ÷ div**
+- `-mux <0..6>` 切换 NNA 父钟：0=periph0(1X) 1=periph0x2 2=uni(1X) 3=uni(2X) 4=video0(4X) 5=pll_cpu 6=csi
+- `-plln <N>` 直接改 `PLL_PERIPH0` 的 N 因子（bits[15:8]）：`-plln 49` → periph0x2=1200M，`-plln 30` → 744M（默认）。**必须在 `hw_init()` 之后应用**——反汇编证实 `libawipubsp.a` 的 `ipu_open_clock` 每次初始化都把 `PLL_PERIPH0` 硬写为 `0xA8001E00`（N=30 → 744M），`-plln` 在库写完后再覆盖 N，才能生效
+- 改频须在 NNA 空闲时进行（benchmark 在 `hw_init` 后、推理前改，推理后恢复）；`-keep` 可保留修改
 
 ### 板端实测（V833，计时口径：`conv_program` 提交完成 → `readl_sig()` 完成信号）
 
-600 MHz（默认，conv1 输入缓存开）：
+默认状态（`PLL_PERIPH0=0xA8001E00` → periph0x2=744M，NNA_CFG div=2 → NNA 实际 **372 MHz**，conv1 输入缓存开）：
 
 | 项 | 值 |
 |---|---|
@@ -152,14 +159,14 @@ NNA clock: restored NNA_CFG to 0xC1000001
 | 吞吐 | ≈ 12.6 fps |
 | 整网实际算力 | ≈ 68 GMAC/s ≈ 136 GOPS |
 
-1200 MHz（`-freq 1200`）：
+1200 MHz（`-plln 49 -div 1 -mux 1` 或 `-mux 5 -div 1` + CPU 1200M）：
 
 | 项 | 值 |
 |---|---|
-| 每轮 NPU 纯计算 | ≈ **22.3 ms**（1.86× 提升，接近线性 2×） |
-| 每轮总耗时（avg） | ≈ 60.1 ms |
-| 吞吐 | ≈ 16.7 fps |
-| 整网实际算力 | ≈ 126 GMAC/s ≈ **251 GOPS（0.25 TOPS）** |
+| 每轮 NPU 纯计算（conv7 单层） | ≈ **2.66 ms**（599 GOPS） |
+| 整网 | 22.3 ms（≈251 GOPS，0.25 TOPS） |
+
+> 注意：默认状态实际是 **372 MHz**（periph0x2=744M ÷ 2），不是此前误以为的 600 MHz；1200 MHz 下 conv7=2.66ms，此前 4.25ms 实际是 744 MHz 的表现。
 
 ### 算力核算口径与结论
 
@@ -178,25 +185,25 @@ NNA clock: restored NNA_CFG to 0xC1000001
 | conv9 | 1 | 512 | 432 | 13×13 | 37.4 M |
 | **合计** | | | | | **2.828 G** |
 
-逐层实测算力（1200 MHz）：
+逐层实测算力（1200 MHz 真频，conv7 用 2.66ms 实测、其余层按 744M→1200M 比例折算）：
 
 | 层 | GMAC/s | GOPS | 说明 |
 |---|---|---|---|
-| conv1 | 41 | 82 | 16 片分片 + in_c 3→8 补零（2.67× 浪费），最差 |
-| conv2 | 86 | 172 | 4 片分片 |
-| conv3 | 158 | 316 | |
-| conv4 | 178 | 355 | |
-| conv5 | 187 | 375 | |
-| conv6 | 187 | 375 | |
-| conv7 | **189** | **378** | **≈ 标称 0.4 TOPS 的 94%，峰值可达** |
-| conv8 | 127 | 253 | 带宽/搬运受限（输入 1024 通道） |
-| conv9 | 127 | 253 | 1×1 小算子 |
+| conv1 | 65 | 130 | 16 片分片 + in_c 3→8 补零（2.67× 浪费），最差 |
+| conv2 | 136 | 272 | 4 片分片 |
+| conv3 | 250 | 500 | |
+| conv4 | 282 | 563 | |
+| conv5 | 296 | 593 | |
+| conv6 | 296 | 593 | |
+| conv7 | **300** | **599** | **纯计算峰值（无补零/无分片/非带宽瓶颈）** |
+| conv8 | 202 | 403 | 带宽/搬运受限（输入 1024 通道） |
+| conv9 | 202 | 403 | 1×1 小算子 |
 
 **结论**：
 - 整网实际算力 = 2.828 G MAC ÷ 22.3 ms ≈ **126 GMAC/s ≈ 251 GOPS（0.25 TOPS）**，为 V833 标称 0.4 TOPS 的 **63%**
-- **峰值算力**由大算子 conv7 代表：**~189 GMAC/s ≈ 378 GOPS**，达到标称的 **94%**，即 NPU 满负荷时接近 0.4T
+- **峰值算力**由大算子 conv7 代表：1200 MHz 下 **797.4 M MAC ÷ 2.66 ms ≈ 300 GMAC/s ≈ 599 GOPS**——超过标称 0.4 TOPS，证实 NNA 跑满 1200 MHz（此前的 189 GMAC/s/378 GOPS 实为 744 MHz 的表现）
 - 整网被三类因素拉低：① conv1 的 3→8 通道补零（2.67× 无效计算）+ 16 片分片；② conv2 的 4 片分片；③ conv8 输入 1024 通道的带宽瓶颈。消除 conv1 补零和分片后，整网理论可达 ~0.33 TOPS（2.703G 有效 MACs ÷ 22ms）
-- 600 MHz 下整网 ≈ 136 GOPS（标称 0.2 TOPS 的 68%），与 1200 MHz 呈 ~1.86× 线性缩放，验证频率修改生效
+- 372 MHz 下整网 ≈ 136 GOPS，与 1200 MHz 呈 ~3.2× 线性缩放，验证频率修改生效（744 MHz→4.25ms、1200 MHz→2.66ms 亦严格线性）
 
 > 注意：该口径排除了 `conv_program` 的提交开销（此前 47 ms 数据含提交时间，偏高）。补零通道是否被硬件跳过无法从软件确认，本核算按"不跳过（全算）"处理；若跳过，conv1 实际 MACs 为 74.8M，峰值结论不变。
 
@@ -231,3 +238,57 @@ python3 src/make_image.py src/yolo_image.h
 | 模型格式 | 量化权重编译内嵌 | `awnn.bin` + `.param` 运行时加载 |
 | 内核接口 | 官方库经 `/dev/mem` 映射 NNA 寄存器 + `/dev/ion` | 自编译 `nna_sunxi_new.ko` 驱动 |
 | 生态 | 面向官方 SDK 通用 API | Maix 生态（摄像头、显示、awnn 模型） |
+
+## NNA 超频工具（pll_cpu 源 / periph0x2 提频 + 升压）
+
+**背景与真实频率**：NNA 默认挂 `pll_periph0x2`。反汇编 `libawipubsp.a` 证实其 `ipu_open_clock` 每次 `hw_init` 都把 `PLL_PERIPH0` 硬写为 `0xA8001E00`（N=30），即 **periph0x2 实际只有 744 MHz**（不是手册默认的 1200M），默认 div=2 → NNA 实际 **372 MHz**。要让 NNA 跑满 1200 MHz 有两条路：
+
+1. **`-plln 49` 提频 periph0x2**（`PLL_PERIPH0` N=49 → 1200M）+ `-mux 1 -div 1` → NNA 1200M
+2. **`-mux 5` 切 pll_cpu 源**（NNA 与 CPU 同频）+ CPU 提到 1200M → NNA 1200M
+
+两条路实测 conv7 都是 **2.66 ms ≈ 599 GOPS**，且与 372M（8.4ms）/ 744M（4.25ms）严格线性（≈0.25 GMAC/s/MHz），证明 2.66ms 是真 1200M 表现。
+
+**工具**（`scripts/`，`make all` 后全部在 `bin/`）：
+- `axp_vcore.c`：通过 `/dev/i2c-4` 直写 AXP2101（0x34）dcdc3 电压寄存器（0x84）。用法：`./axp_vcore read|write <500..1220 mV>`。**`write` 为分步爬升**（每步 30mV、步间 20ms），避免一步跳 200mV+ 造成 dcdc 输出过冲导致死机
+- `setcpu.sh`：CPU 频率设置脚本（userspace governor + scaling_setspeed + 可选电压联动）。用法：`sh setcpu.sh`（查看状态）、`sh setcpu.sh 1200 -v 1100`（设频+升压）
+- `sweep_oc.sh`：升压 + 逐档扫频脚本（带 25s 超时检测冻结）。用法：`sh sweep_oc.sh <电压mV> <档位kHz...>`
+
+**推荐操作流程**（先低速运行，逐步升频——直接开机加压升频必死机）：
+```sh
+# 1. 推 bin/ 到板子
+adb push bin/ /tmp/awtest/
+
+# 2. 先低速起步，逐档升频 + 电压分步爬（每档确认稳定再升）
+sh setcpu.sh 600 -v 900
+sh setcpu.sh 816 -v 1000
+sh setcpu.sh 912 -v 1050
+sh setcpu.sh 1008 -v 1100
+sh setcpu.sh 1104 -v 1100
+sh setcpu.sh 1200 -v 1100      # 最后到目标
+
+# 3. NNA 跑满 1200M（两条路任选）
+./nna_bench 10 -op 7 -plln 49 -div 1 -mux 1    # 路1：periph0x2 提频
+./nna_bench 10 -op 7 -mux 5 -div 1             # 路2：pll_cpu 源
+# 稳定时 conv7 ≈ 2.66 ms（599 GOPS）；冻结则断电重启
+
+# 4. 自动扫频找稳定上限（脚本带 25s 超时，冻结自动恢复）
+sh /tmp/awtest/sweep_oc.sh 1100 600 816 912 1008 1104 1200
+```
+
+**扫频实测**（1.1V，mux=5，conv7 单层）：
+
+| CPU=PLL_CPUX | conv7 | 等效 NNA |
+|---|---|---|
+| 600 MHz | 5.25 ms | 600 MHz |
+| 816 MHz | 3.88 ms | 816 MHz |
+| 912 MHz | 3.46 ms | 912 MHz |
+| 1008 MHz | 3.14 ms | 1008 MHz |
+| 1104 MHz | 2.87 ms | 1104 MHz |
+| 1200 MHz | 2.66 ms | 1200 MHz |
+
+**注意事项**：
+- **直接开机加压升频必死机**：开机负载未稳时一步跳 200mV+ 会触发 dcdc 过冲/PMIC 保护。必须**先低速运行，电压分步爬、频率分档升**，每档给 PLL 重锁和 dcdc 稳定的时间
+- **1.0V 下 1104/1200 MHz 必冻**；1.1V 是稳定底线（AXP2101 dcdc3 上限 1.22V，勿超）
+- 电压在 CPU 切频时会被 cpufreq 按 OPP 表重置（600M→900mV，816M+→1.0V），须在设频**之后**再升压
+- `-plln` 直接改 PLL_PERIPH0 有风险（periph0 喂总线，超 1200M 前实测冻结）；`-mux 5` 依赖 CPU 频率稳定（cpufreq 动态调频会改 PLL_CPU，需 userspace governor 锁定）
+- 冻结时 adb 可能无响应，需断电重启；`/tmp` 重启后清空，需重推文件

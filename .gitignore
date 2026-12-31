@@ -1,2 +1,13 @@
+# build artifacts
 *.o
+bench-src/
+bin/
+bin.tar.gz
+
+# board-side copies that live in bin/ (sources are tracked in scripts/)
+axp_vcore
 nna_bench
+nna_yolov2tiny
+
+# temp files
+*.log
